@@ -53,7 +53,10 @@ func Extract(ctx context.Context, browser, domain string) (string, error) {
 		latest  time.Time
 	}
 
-	var profiles []*profileCookies
+	// A single browser profile can be backed by several cookie stores, e.g.
+	// Firefox keeps persistent cookies in cookies.sqlite and session cookies
+	// in sessionstore-backups/recovery.jsonlz4. Merge them per profile.
+	byProfile := make(map[string]*profileCookies)
 	var lastErr error
 
 	for store := range kooky.TraverseCookieStores(ctx).OnlyCookieStores() {
@@ -62,8 +65,12 @@ func Extract(ctx context.Context, browser, domain string) (string, error) {
 			continue
 		}
 
-		pc := &profileCookies{profile: store.Profile()}
-		for cookie, err := range store.TraverseCookies(kooky.Valid, kooky.DomainHasSuffix(domain)) {
+		pc, ok := byProfile[store.Profile()]
+		if !ok {
+			pc = &profileCookies{profile: store.Profile()}
+			byProfile[store.Profile()] = pc
+		}
+		for cookie, err := range store.TraverseCookies(notExpired, kooky.DomainHasSuffix(domain)) {
 			if err != nil {
 				lastErr = err
 				continue
@@ -74,7 +81,10 @@ func Extract(ctx context.Context, browser, domain string) (string, error) {
 			}
 		}
 		store.Close()
+	}
 
+	var profiles []*profileCookies
+	for _, pc := range byProfile {
 		if len(pc.cookies) > 0 {
 			profiles = append(profiles, pc)
 		}
@@ -97,6 +107,16 @@ func Extract(ctx context.Context, browser, domain string) (string, error) {
 
 	return cookieHeader(chosen.cookies), nil
 }
+
+// notExpired keeps session cookies and cookies that haven't expired yet.
+//
+// kooky.Valid is deliberately not used: it also runs net/http's
+// Cookie.Valid(), which rejects values containing '"'. iCloud's auth cookies
+// (X-APPLE-WEBAUTH-TOKEN, X-APPLE-DS-WEB-SESSION-TOKEN, ...) are quoted, so
+// kooky.Valid silently drops every one of them.
+var notExpired = kooky.FilterFunc(func(c *kooky.Cookie) bool {
+	return c != nil && (c.Expires.IsZero() || c.Expires.After(time.Now()))
+})
 
 // cookieHeader collapses cookies into a "name=value; ..." header string,
 // keeping only the most specific (longest domain) match per cookie name,
