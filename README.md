@@ -19,12 +19,33 @@ This tool automates creation and management of iCloud "Hide My Email" addresses.
 
 ## Getting your iCloud session cookie string
 
+### Option A: fetch straight from your browser (recommended)
+
+If you're already logged in to [icloud.com](https://www.icloud.com) in Firefox, Chrome, Chromium, Brave, Edge, Opera, or Safari, hme-cli can pull the session cookies out of the browser's own cookie store for you:
+
+```bash
+hme-cli fetch-cookies firefox
+# or: chrome, chromium, brave, edge, opera, safari
+```
+
+This writes the cookie header to `~/.config/hme-cli/cookies.txt`, same as the manual method below. Run it again whenever your session expires.
+
+You can also skip the file entirely and read cookies from the browser on every invocation with `--cookies-from-browser`:
+
+```bash
+hme-cli --cookies-from-browser firefox l
+```
+
+If a command fails because your session has expired, hme-cli will suggest re-running `fetch-cookies`.
+
+### Option B: manual export
+
 1. Install the browser extension: **Cookie-Editor** (https://cookie-editor.com/) or another cookie export tool.
 2. Login to [https://www.icloud.com](https://www.icloud.com) and open the extension.
 3. Use **Export > Header String** (this produces the value used in the `Cookie:` request header).
 4. Paste that exact single-line header string into `~/.config/hme-cli/cookies.txt`.
 
-**Important:** keep that file readable only by you. If the session expires, repeat the export.
+**Important:** keep that file readable only by you. If the session expires, repeat the export (or switch to `fetch-cookies` above).
 
 ## Examples
 

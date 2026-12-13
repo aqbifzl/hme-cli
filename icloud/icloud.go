@@ -15,6 +15,20 @@ const (
 	BaseURLV2 = "https://p68-maildomainws.icloud.com/v2/hme"
 )
 
+// ErrSessionExpired is returned when a request fails in a way that strongly
+// suggests the session cookies are no longer valid, e.g. an unauthorized/
+// forbidden status or a response that isn't JSON (typically an HTML login
+// page served in place of the API response).
+var ErrSessionExpired = errors.New("icloud session cookies appear to be invalid or expired")
+
+func looksLikeAuthFailure(statusCode int, body []byte) bool {
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return true
+	}
+	trimmed := bytes.TrimSpace(body)
+	return len(trimmed) > 0 && trimmed[0] != '{' && trimmed[0] != '['
+}
+
 type Client struct {
 	httpClient *http.Client
 }
@@ -179,10 +193,16 @@ func (c *Client) doPostRequest(endpoint string, payload any, target any) error {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if looksLikeAuthFailure(resp.StatusCode, respBodyBytes) {
+			return fmt.Errorf("%w (http %d)", ErrSessionExpired, resp.StatusCode)
+		}
 		return fmt.Errorf("unexpected http status %d: %s", resp.StatusCode, string(respBodyBytes))
 	}
 
 	if err := json.Unmarshal(respBodyBytes, target); err != nil {
+		if looksLikeAuthFailure(resp.StatusCode, respBodyBytes) {
+			return fmt.Errorf("%w: %v", ErrSessionExpired, err)
+		}
 		dump := string(respBodyBytes)
 		if len(dump) > 1024 {
 			dump = dump[:1024] + " ... (truncated)"
@@ -205,12 +225,23 @@ func (c *Client) ListEmails() (*EmailList, error) {
 	}
 	defer resp.Body.Close()
 
+	respBodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
 	if resp.StatusCode != http.StatusOK {
+		if looksLikeAuthFailure(resp.StatusCode, respBodyBytes) {
+			return nil, fmt.Errorf("%w (http %d)", ErrSessionExpired, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("invalid status code: %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 
 	var emailList EmailList
-	if err := json.NewDecoder(resp.Body).Decode(&emailList); err != nil {
+	if err := json.Unmarshal(respBodyBytes, &emailList); err != nil {
+		if looksLikeAuthFailure(resp.StatusCode, respBodyBytes) {
+			return nil, fmt.Errorf("%w: %v", ErrSessionExpired, err)
+		}
 		return nil, fmt.Errorf("failed to parse json: %w", err)
 	}
 

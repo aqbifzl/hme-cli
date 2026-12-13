@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hme-cli/browsercookies"
 	"hme-cli/icloud"
 	"os"
 	"path/filepath"
@@ -16,8 +17,14 @@ import (
 )
 
 var (
-	ErrCookieFileEmpty = errors.New("cookie file exists but is empty")
+	ErrCookieFileEmpty   = errors.New("cookie file exists but is empty")
+	ErrCookieFileMissing = errors.New("cookie file missing")
 )
+
+func fetchCookiesHint() string {
+	return fmt.Sprintf("hint: fetch fresh cookies straight from your browser instead:\n  hme-cli fetch-cookies <browser>\n  supported browsers: %s",
+		strings.Join(browsercookies.SupportedBrowsers, ", "))
+}
 
 func ensureCookieFile(path string) (string, error) {
 	info, err := os.Stat(path)
@@ -27,7 +34,7 @@ func ensureCookieFile(path string) (string, error) {
 			return "", fmt.Errorf("failed to create config directory: %w", err)
 		}
 
-		return "", fmt.Errorf("cookie file missing and was created, copy cookies from icloud.com to %s. Please check README.md for details", path)
+		return "", fmt.Errorf("%w: copy cookies from icloud.com to %s (or run `hme-cli fetch-cookies <browser>`). Please check README.md for details", ErrCookieFileMissing, path)
 	} else if err != nil {
 		return "", fmt.Errorf("cookie file access error: %w", err)
 	}
@@ -53,19 +60,44 @@ func ensureCookieFile(path string) (string, error) {
 	return cookieStr, nil
 }
 
-func getCookies() (string, error) {
+func cookiesFilePath() (string, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("failed to determine home directory: %w", err)
 	}
-	configPath := filepath.Join(homeDir, ".config", "hme-cli", "cookies.txt")
+	return filepath.Join(homeDir, ".config", "hme-cli", "cookies.txt"), nil
+}
 
-	rawCookies, err := ensureCookieFile(configPath)
+func getCookies() (string, error) {
+	configPath, err := cookiesFilePath()
 	if err != nil {
 		return "", err
 	}
 
-	return rawCookies, nil
+	return ensureCookieFile(configPath)
+}
+
+// newClient builds an icloud client either from the saved cookies file, or,
+// when --cookies-from-browser was passed, directly from the given browser's
+// local cookie store.
+func newClient(ctx context.Context, c *cli.Command) (*icloud.Client, error) {
+	var rawCookies string
+
+	if browser := c.String("cookies-from-browser"); browser != "" {
+		cookies, err := browsercookies.Extract(ctx, browser, "icloud.com")
+		if err != nil {
+			return nil, fmt.Errorf("failed to extract cookies from %s: %w", browser, err)
+		}
+		rawCookies = cookies
+	} else {
+		cookies, err := getCookies()
+		if err != nil {
+			return nil, err
+		}
+		rawCookies = cookies
+	}
+
+	return icloud.NewClient(rawCookies)
 }
 
 func getCachePath() (string, error) {
@@ -140,19 +172,14 @@ func getAnonymousIds(c *cli.Command) ([]string, error) {
 }
 
 func main() {
-	rawCookies, err := getCookies()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-
-	ic, err := icloud.NewClient(rawCookies)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error initializing client: %v\n", err)
-		os.Exit(1)
-	}
-
 	cmd := &cli.Command{
+		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name: "cookies-from-browser",
+				Usage: fmt.Sprintf("read session cookies directly from BROWSER instead of the cookies file (supported: %s)",
+					strings.Join(browsercookies.SupportedBrowsers, ", ")),
+			},
+		},
 		Commands: []*cli.Command{
 			{
 				Name:    "new",
@@ -188,6 +215,11 @@ func main() {
 					count := c.Int("count")
 					if count < 1 {
 						return fmt.Errorf("count must be at least 1")
+					}
+
+					ic, err := newClient(ctx, c)
+					if err != nil {
+						return err
 					}
 
 					label := c.String("label")
@@ -232,6 +264,11 @@ func main() {
 						return fmt.Errorf("anonymous ids not provided")
 					}
 
+					ic, err := newClient(ctx, c)
+					if err != nil {
+						return err
+					}
+
 					fmt.Printf("deactivating %d addresses...\n", len(ids))
 
 					for _, id := range ids {
@@ -261,6 +298,11 @@ func main() {
 
 					if len(ids) == 0 {
 						return fmt.Errorf("anonymous ids not provided")
+					}
+
+					ic, err := newClient(ctx, c)
+					if err != nil {
+						return err
 					}
 
 					fmt.Printf("reactivating %d addresses...\n", len(ids))
@@ -303,6 +345,11 @@ func main() {
 						}
 					}
 
+					ic, err := newClient(ctx, c)
+					if err != nil {
+						return err
+					}
+
 					emailList, err := ic.ListEmails()
 					if err != nil {
 						return err
@@ -335,11 +382,50 @@ func main() {
 					return nil
 				},
 			},
+			{
+				Name:      "fetch-cookies",
+				Aliases:   []string{"fc"},
+				Usage:     "extract icloud.com session cookies from a local browser and save them to the cookies file",
+				ArgsUsage: "<browser>",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					browser := strings.TrimSpace(c.Args().First())
+					if browser == "" {
+						return fmt.Errorf("browser argument required, one of: %s", strings.Join(browsercookies.SupportedBrowsers, ", "))
+					}
+					if !browsercookies.IsSupported(browser) {
+						return fmt.Errorf("unsupported browser %q, one of: %s", browser, strings.Join(browsercookies.SupportedBrowsers, ", "))
+					}
+
+					rawCookies, err := browsercookies.Extract(ctx, browser, "icloud.com")
+					if err != nil {
+						return fmt.Errorf("failed to extract cookies from %s: %w", browser, err)
+					}
+
+					path, err := cookiesFilePath()
+					if err != nil {
+						return err
+					}
+
+					if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+						return fmt.Errorf("failed to create config directory: %w", err)
+					}
+
+					if err := os.WriteFile(path, []byte(rawCookies), 0600); err != nil {
+						return fmt.Errorf("failed to write cookies file: %w", err)
+					}
+
+					fmt.Printf("saved icloud.com cookies from %s to %s\n", browser, path)
+					return nil
+				},
+			},
 		},
 	}
 
 	if err := cmd.Run(context.Background(), os.Args); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		if errors.Is(err, icloud.ErrSessionExpired) || errors.Is(err, ErrCookieFileEmpty) || errors.Is(err, ErrCookieFileMissing) {
+			fmt.Fprintln(os.Stderr, fetchCookiesHint())
+		}
 		os.Exit(1)
 	}
 }
